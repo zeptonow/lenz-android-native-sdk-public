@@ -73,7 +73,10 @@ object ScreenshotManager {
         this.minResolution = resolution
     }
 
+    @Synchronized
     fun start(context: Context, startTs: Long) {
+        if (screenShotJob?.isActive == true) return
+
         uiContext = WeakReference(context)
         firstTs = startTs.toString()
         lastOrientation = -1
@@ -91,9 +94,10 @@ object ScreenshotManager {
         }
     }
 
-
+    @Synchronized
     fun stop() {
         screenShotJob?.cancel()
+        screenShotJob = null
         terminate()
         synchronized(sanitizedElements) {
             sanitizedElements.clear()
