@@ -77,15 +77,15 @@ object ScreenshotManager {
         uiContext = WeakReference(context)
         firstTs = startTs.toString()
         lastOrientation = -1
-        val intervalMillis =
-            OpenReplay.options.screenshotFrequency.millis / OpenReplay.options.fps.toLong()
+        val options = OpenReplay.options
+        val intervalMillis = options.getScreenshotIntervalMs()
 
         screenShotJob = scope.launch {
             checkAndReportOrientationChange()
-            launch { makeScreenshotAndSaveWithArchive() }
+            launch { makeScreenshotAndSaveWithArchive(options.lossyWebPQuality) }
             while (true) {
                 delay(intervalMillis)
-                launch { makeScreenshotAndSaveWithArchive() }
+                launch { makeScreenshotAndSaveWithArchive(options.lossyWebPQuality) }
                 launch { sendScreenshotArchives() }
             }
         }
@@ -156,15 +156,18 @@ object ScreenshotManager {
         }
     }
 
-    private suspend fun makeScreenshotAndSaveWithArchive(chunk: Int = 10) {
+    private suspend fun makeScreenshotAndSaveWithArchive(lossyWebPQuality: Int?, chunk: Int = 10) {
         coroutineScope {
             try {
                 checkAndReportOrientationChange()
                 val screenShotBitmap = withContext(Dispatchers.Main) { captureScreenshot() }
                 val screenShotFolder = getScreenshotFolder()
                 val screenShotFile = File(screenShotFolder, "${System.currentTimeMillis()}.jpeg")
-                FileOutputStream(screenShotFile).use { out -> out.write(compress(screenShotBitmap)) }
+                val bytes = compress(screenShotBitmap, lossyWebPQuality)
                 archiveMutex.withLock {
+                    // stop() can flush the archive while a frame is still encoding.
+                    if (!isActive) return@withLock
+                    FileOutputStream(screenShotFile).use { out -> out.write(bytes) }
                     if (screenShotFolder.listFiles().orEmpty().size >= chunk) {
                         archivateFolder(folder = screenShotFolder)
                     }
@@ -483,7 +486,7 @@ object ScreenshotManager {
         return patternBitmap
     }
 
-    private suspend fun compress(originalBitmap: Bitmap): ByteArray = suspendCoroutine {
+    private suspend fun compress(originalBitmap: Bitmap, lossyWebPQuality: Int?): ByteArray = suspendCoroutine {
         ByteArrayOutputStream().use { outputStream ->
             try {
                 if (originalBitmap.width <= 0 || originalBitmap.height <= 0) {
@@ -515,11 +518,15 @@ object ScreenshotManager {
                 }
 
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        updated.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, quality, outputStream)
-                    } else {
-                        updated.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
+                    val encoded = when {
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.R ->
+                            updated.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
+                        lossyWebPQuality == null ->
+                            updated.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, quality, outputStream)
+                        else ->
+                            updated.compress(Bitmap.CompressFormat.WEBP_LOSSY, lossyWebPQuality, outputStream)
                     }
+                    check(encoded) { "Screenshot encoding failed" }
                     it.resumeWith(Result.success(outputStream.toByteArray()))
                 } finally {
                     // Recycle scaled bitmap to free memory (only if different from original)
