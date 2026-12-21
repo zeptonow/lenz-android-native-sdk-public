@@ -82,7 +82,12 @@ object OpenReplay {
     // Session state management
     @Volatile
     private var isSessionStarted = false
-    private val sessionLock = Any()
+    internal val sessionLock = Any()
+    private val backgroundTimer = BackgroundSessionTimer()
+    private var sessionStarting = false
+    private var sessionPaused = false
+    private var pausedByClient = false
+    private var pendingStartCallback: (() -> Unit)? = null
 
 
     fun start(context: Context, projectKey: String, options: OROptions, onStarted: () -> Unit) {
@@ -95,6 +100,7 @@ object OpenReplay {
         this.appContext = appContext
         this.options = options
         this.projectKey = projectKey
+        if (!isSessionStarted) pendingStartCallback = onStarted
         NetworkManager.maxImageUploadSizeBytes = options.maxImageArchiveSizeBytes
 
         // Initialize LifecycleManager immediately to capture current activity
@@ -121,7 +127,8 @@ object OpenReplay {
                     capabilities: NetworkCapabilities
                 ) {
                     super.onCapabilitiesChanged(network, capabilities)
-                    handleNetworkChange(capabilities, onStarted)
+                    // A paused capture must resume on the same thread as lifecycle callbacks.
+                    CoroutineScope(Dispatchers.Main).launch { resumeIfEligible() }
                 }
             }
 
@@ -143,11 +150,7 @@ object OpenReplay {
             val intentFilter = IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION)
             this.broadcastReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    val activeNetworkInfo = connectivityManager?.activeNetworkInfo
-                    if (activeNetworkInfo != null && activeNetworkInfo.isConnected) {
-                        // Call your method to handle connectivity change
-                        startSession(onStarted)
-                    }
+                    resumeIfEligible()
                 }
             }
             appContext.registerReceiver(this.broadcastReceiver, intentFilter)
@@ -155,62 +158,56 @@ object OpenReplay {
         checkForLateMessages()
     }
 
-    private fun handleNetworkChange(capabilities: NetworkCapabilities, onStarted: () -> Unit) {
-        when {
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && !options.wifiOnly -> {
-                startSession(onStarted)
+    // Called under sessionLock, including before delayed /start retries.
+    internal fun canStartSession(): Boolean =
+        appContext != null && !backgroundTimer.inBackground && !pausedByClient &&
+            NetworkManager.canStartSession(options.wifiOnly)
+
+    fun startSession(onStarted: () -> Unit) {
+        synchronized(sessionLock) {
+            // Network and foreground callbacks can arrive together.
+            if (sessionStarting || isSessionStarted || !canStartSession()) return
+            val context = appContext ?: return
+            
+            sessionStarting = true
+            sessionStartTs = Date().time
+            val activityContext = lifecycleManager?.currentActivity
+            SessionRequest.create(context, activityContext, false) { response ->
+                synchronized(sessionLock) {
+                    sessionStarting = false
+                    if (response == null) {
+                        DebugUtils.error("Openreplay: no response from /start request")
+                        return@create
+                    }
+                    // Recheck after the request. Keep the response cached until eligible.
+                    if (!canStartSession()) return@create
+
+                    MessageCollector.start(context)
+                    startCapture(context)
+                    if (options.crashes) {
+                        Crash.init(context)
+                        Crash.start()
+                    }
+                    isSessionStarted = true
+                    sessionPaused = false
+                    val callback = pendingStartCallback
+                    pendingStartCallback = null
+                    callback?.invoke()
+                    onStarted()
+                }
             }
         }
     }
 
-    fun startSession(onStarted: () -> Unit) {
-        synchronized(sessionLock) {
-            if (isSessionStarted) {
-                if (options.debugLogs) {
-                    DebugUtils.log("Session already started, skipping duplicate start")
-                }
-                return
+    private fun startCapture(context: Context) {
+        with(options) {
+            if (screen) {
+                ScreenshotManager.setSettings(getCaptureSettings(fps = 1, quality = screenshotQuality))
+                ScreenshotManager.start(context, sessionStartTs)
             }
-            
-            val context = appContext
-            if (context == null) {
-                DebugUtils.error("App context is null, cannot start session")
-                return
-            }
-            
-            sessionStartTs = Date().time
-            val activityContext = lifecycleManager?.currentActivity
-            SessionRequest.create(context, activityContext, false) { sessionResponse ->
-                if (sessionResponse == null) {
-                    DebugUtils.error("Openreplay: no response from /start request")
-                    return@create
-                }
-
-                MessageCollector.start(context)
-
-                with(options) {
-                    if (screen) {
-                        ScreenshotManager.setSettings(
-                            settings = getCaptureSettings(
-                                fps = 1,
-                                quality = options.screenshotQuality
-                            )
-                        )
-                        ScreenshotManager.start(context, sessionStartTs)
-                    }
-                    if (logs) LogsListener.start()
-                    if (crashes) {
-                        Crash.init(context)
-                        Crash.start()
-                    }
-                    if (performances) PerformanceListener.getInstance(context).start()
-                    if (analytics) Analytics.start()
-                }
-                
-                isSessionStarted = true
-                onStarted()
-            }
+            if (logs) LogsListener.start()
+            if (performances) PerformanceListener.getInstance(context).start()
+            if (analytics) Analytics.start()
         }
     }
 
@@ -325,81 +322,76 @@ object OpenReplay {
         }
     }
 
-    /**
-     * Pause the tracker when app goes to background.
-     * This pauses analytics collection but maintains the session.
-     */
-    fun pause() {
+    /** Update the limit for the next foreground check without changing the current session. */
+    fun setBackgroundSessionTimeoutMs(timeoutMs: Long) {
         synchronized(sessionLock) {
-            if (!isSessionStarted) {
-                if (options.debugLogs) {
-                    DebugUtils.log("Cannot pause - session not started")
-                }
-                return
-            }
-            
-            if (options.debugLogs) {
-                DebugUtils.log("Pausing OpenReplay tracker")
-            }
-            
-            // Pause components without destroying them
-            ScreenshotManager.stop()
-            Analytics.stop()
-            LogsListener.stop()
-            appContext?.let {
-                PerformanceListener.getInstance(it).stop()
-            }
-            MessageCollector.pause()
-            
-            // Note: We keep lifecycle manager, network callbacks, and session active
+            options = options.copy(backgroundSessionTimeoutMs = timeoutMs)
         }
     }
-    
-    /**
-     * Resume the tracker when app returns to foreground.
-     * This resumes analytics collection.
-     */
+
+    internal fun onBackground(elapsedMs: Long) {
+        synchronized(sessionLock) {
+            backgroundTimer.background(elapsedMs)
+            Analytics.sendBackgroundEvent(1u)
+            pauseCapture()
+        }
+    }
+
+    internal fun onForeground(elapsedMs: Long) {
+        synchronized(sessionLock) {
+            if (!backgroundTimer.inBackground) return
+            if (backgroundTimer.foreground(elapsedMs, options.backgroundSessionTimeoutMs)) {
+                // Keep lifecycle and connectivity listeners. A full stop would unregister both
+                // and block the main thread waiting for the message executor to terminate.
+                SessionRequest.clear()
+                NetworkManager.clearSession()
+                MessageCollector.resetForNewSession()
+                isSessionStarted = false
+                sessionStarting = false
+                sessionPaused = false
+                sessionStartTs = 0L
+            }
+            resumeIfEligible(fromBackground = true)
+        }
+    }
+
+    /** A client pause (e.g. loss of connectivity) survives lifecycle transitions. */
+    fun pause() {
+        synchronized(sessionLock) {
+            pausedByClient = true
+            pauseCapture()
+        }
+    }
+
+    private fun pauseCapture() {
+        if (!isSessionStarted || sessionPaused) return
+        sessionPaused = true
+        ScreenshotManager.stop()
+        Analytics.stop()
+        LogsListener.stop()
+        appContext?.let { PerformanceListener.getInstance(it).stop() }
+        MessageCollector.pause()
+    }
+
     fun resume() {
         synchronized(sessionLock) {
+            pausedByClient = false
+            resumeIfEligible()
+        }
+    }
+
+    private fun resumeIfEligible(fromBackground: Boolean = false) {
+        synchronized(sessionLock) {
             if (!isSessionStarted) {
-                // If session was never started, start it now
-                if (options.debugLogs) {
-                    DebugUtils.log("Session not started, starting new session")
-                }
-                startSession(onStarted = {})
+                startSession {}
                 return
             }
-            
-            if (options.debugLogs) {
-                DebugUtils.log("Resuming OpenReplay tracker")
-            }
-            
-            val context = appContext
-            if (context == null) {
-                DebugUtils.error("App context is null, cannot resume")
-                return
-            }
-            
-            // Resume message collector
+            if (!sessionPaused || !canStartSession()) return
+            val context = appContext ?: return
+            sessionPaused = false
             MessageCollector.resume()
-            
-            // Restart components
-            with(options) {
-                if (screen) {
-                    ScreenshotManager.setSettings(
-                        settings = getCaptureSettings(
-                            fps = 1,
-                            quality = screenshotQuality
-                        )
-                    )
-                    ScreenshotManager.start(context, sessionStartTs)
-                }
-                if (logs) LogsListener.start()
-                if (performances) {
-                    PerformanceListener.getInstance(context).start()
-                }
-                if (analytics) Analytics.start()
-            }
+            startCapture(context)
+            if (fromBackground) Analytics.sendBackgroundEvent(0u)
         }
     }
 
@@ -455,12 +447,18 @@ object OpenReplay {
             
             if (closeSession) {
                 SessionRequest.clear()
+                appContext = null
             }
             
             connectivityManager = null
             
             // Reset session state
+            backgroundTimer.reset()
+            pausedByClient = false
+            pendingStartCallback = null
             isSessionStarted = false
+            sessionStarting = false
+            sessionPaused = false
         }
     }
 
@@ -550,6 +548,8 @@ object OpenReplay {
     }
 
     fun getSessionID(): String {
+        // Identity updates must wait until the collector accepts events for this ID.
+        if (!isSessionStarted && connectivityManager != null) return ""
         return SessionRequest.getSessionId() ?: ""
     }
 

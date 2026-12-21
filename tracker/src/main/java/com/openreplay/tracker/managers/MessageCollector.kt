@@ -13,16 +13,23 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 object MessageCollector {
+    @Volatile
     private var messagesWaiting = mutableListOf<ByteArray>()
     private val messagesWaitingBackup = mutableListOf<ByteArray>()
     private var nextMessageIndex = 0
     private var sendingLastMessages = false
     private val maxMessagesSize = 500_000
+    // Keep failed batches across rotation, bounded to four MB even during an outage.
+    private const val MAX_BATCH_RETRIES = 5
+    private const val MAX_PENDING_BATCHES = 8
+    @Volatile
+    private var retries = ArrayBlockingQueue<NetworkManager.MessageBatch>(MAX_PENDING_BATCHES)
     private var lateMessagesFile: File? = null
     private var tick = 0
     private var sendIntervalFuture: ScheduledFuture<*>? = null
@@ -157,24 +164,37 @@ object MessageCollector {
         // Recreate executor service for potential restart
         executorService = Executors.newScheduledThreadPool(2)
         
+        retries = ArrayBlockingQueue(MAX_PENDING_BATCHES)
         isStarted = false
         isPaused = false
         
         DebugUtils.log("MessageCollector stopped")
     }
 
+    /** Start a clean event stream. Encoded retries keep their original token and index. */
+    @Synchronized
+    internal fun resetForNewSession() {
+        messagesWaiting = mutableListOf()
+        messagesWaitingBackup.clear()
+        nextMessageIndex = 0
+        sendingLastMessages = false
+        debouncedMessage = null
+    }
+
+    @Synchronized
     private fun flushMessages() {
         if (NetworkManager.sessionId == null && !sendingLastMessages) {
             DebugUtils.log("Session not initialized yet, skipping flush")
             return
         }
         
+        retries.poll()?.let { sendBatch(it) }
         val messages = mutableListOf<ByteArray>()
         var sentSize = 0
-        while (messagesWaiting.isNotEmpty() && sentSize + messagesWaiting.first().size <= maxMessagesSize) {
-            messagesWaiting.firstOrNull()?.let { message ->
+        synchronized(messagesWaiting) {
+            while (messagesWaiting.isNotEmpty() && sentSize + messagesWaiting.first().size <= maxMessagesSize) {
+                val message = messagesWaiting.removeAt(0)
                 messages.add(message)
-                messagesWaiting.removeAt(0)
                 sentSize += message.size
             }
         }
@@ -201,13 +221,19 @@ object MessageCollector {
         }
 
         nextMessageIndex += messages.size
-        DebugUtils.log("messages batch ${content.toByteArray().size}")
+        DebugUtils.log("messages batch ${content.size()}")
 
-        NetworkManager.sendMessage(content.toByteArray()) { success ->
+        sendBatch(NetworkManager.MessageBatch(content.toByteArray()), sendingLastMessages)
+    }
+
+    private fun sendBatch(batch: NetworkManager.MessageBatch, last: Boolean = false) {
+        val pending = retries
+        NetworkManager.sendMessage(batch) { success ->
             if (!success) {
-                DebugUtils.log("<><>re-sending failed batch<><>")
-                messagesWaiting.addAll(0, messages)
-            } else if (sendingLastMessages) {
+                if (++batch.failures > MAX_BATCH_RETRIES || !pending.offer(batch)) {
+                    DebugUtils.warn("Message batch retry limit reached")
+                }
+            } else if (last && pending === retries) {
                 sendingLastMessages = false
                 lateMessagesFile?.let { file ->
                     if (file.exists()) {
@@ -273,14 +299,14 @@ object MessageCollector {
     }
 
     private fun sendRawMessage(data: ByteArray) {
+        val queue = messagesWaiting
         executorService.execute {
+            if (queue !== messagesWaiting) return@execute
             if (data.size > maxMessagesSize) {
                 DebugUtils.log("<><><>Single message size exceeded limit")
                 return@execute
             }
-            synchronized(messagesWaiting) {
-                messagesWaiting.add(data)
-            }
+            synchronized(queue) { queue.add(data) }
             if (OpenReplay.bufferingMode) {
                 synchronized(messagesWaitingBackup) {
                     messagesWaitingBackup.add(data)

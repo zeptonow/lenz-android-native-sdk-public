@@ -19,6 +19,8 @@ import androidx.compose.ui.platform.ComposeView
 import com.openreplay.tracker.OpenReplay
 import com.openreplay.tracker.SanitizableViewGroup
 import com.openreplay.tracker.listeners.PerformanceListener
+import com.openreplay.tracker.models.SessionRequest
+import com.openreplay.tracker.models.SessionResponse
 import com.openreplay.tracker.models.script.ORMobilePerformanceEvent
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +31,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,8 +47,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.suspendCoroutine
 
 object ScreenshotManager {
-    private var lastTs: String = ""
-    private var firstTs: String = ""
+    private var finalArchive: Job? = null
     private val sanitizedElements: MutableList<WeakReference<View>> = mutableListOf()
     private var quality: Int = 10
     private var minResolution: Int = 320
@@ -75,17 +77,20 @@ object ScreenshotManager {
 
     fun start(context: Context, startTs: Long) {
         uiContext = WeakReference(context)
-        firstTs = startTs.toString()
+        val session = SessionRequest.currentSession() ?: return
+        val previousArchive = finalArchive
         lastOrientation = -1
         val intervalMillis =
             OpenReplay.options.screenshotFrequency.millis / OpenReplay.options.fps.toLong()
 
         screenShotJob = scope.launch {
+            // Finish draining the shared screenshot folder before writing new frames.
+            previousArchive?.join()
             checkAndReportOrientationChange()
-            launch { makeScreenshotAndSaveWithArchive() }
+            launch { makeScreenshotAndSaveWithArchive(session, startTs) }
             while (true) {
                 delay(intervalMillis)
-                launch { makeScreenshotAndSaveWithArchive() }
+                launch { makeScreenshotAndSaveWithArchive(session, startTs) }
                 launch { sendScreenshotArchives() }
             }
         }
@@ -93,8 +98,10 @@ object ScreenshotManager {
 
 
     fun stop() {
-        screenShotJob?.cancel()
-        terminate()
+        val capture = screenShotJob
+        screenShotJob = null
+        capture?.cancel()
+        if (capture != null) terminate(capture)
         synchronized(sanitizedElements) {
             sanitizedElements.clear()
         }
@@ -156,17 +163,18 @@ object ScreenshotManager {
         }
     }
 
-    private suspend fun makeScreenshotAndSaveWithArchive(chunk: Int = 10) {
+    private suspend fun makeScreenshotAndSaveWithArchive(session: SessionResponse, startTs: Long, chunk: Int = 10) {
         coroutineScope {
             try {
                 checkAndReportOrientationChange()
                 val screenShotBitmap = withContext(Dispatchers.Main) { captureScreenshot() }
                 val screenShotFolder = getScreenshotFolder()
                 val screenShotFile = File(screenShotFolder, "${System.currentTimeMillis()}.jpeg")
-                FileOutputStream(screenShotFile).use { out -> out.write(compress(screenShotBitmap)) }
+                val bytes = compress(screenShotBitmap)
                 archiveMutex.withLock {
+                    screenShotFile.writeBytes(bytes)
                     if (screenShotFolder.listFiles().orEmpty().size >= chunk) {
-                        archivateFolder(folder = screenShotFolder)
+                        archivateFolder(screenShotFolder, session, startTs)
                     }
                 }
             } catch (e: IllegalStateException) {
@@ -177,11 +185,15 @@ object ScreenshotManager {
         }
     }
 
-    private fun terminate() {
-        scope.launch {
+    private fun terminate(capture: Job) {
+        val session = SessionRequest.currentSession() ?: return
+        val startTs = OpenReplay.sessionStartTs
+        val previousArchive = finalArchive
+        finalArchive = scope.launch {
             try {
-                val screenshotFolder = getScreenshotFolder()
-                archiveMutex.withLock { archivateFolder(screenshotFolder) }
+                previousArchive?.join()
+                capture.join()
+                archiveMutex.withLock { archivateFolder(getScreenshotFolder(), session, startTs) }
                 sendScreenshotArchives()
             } catch (e: Exception) {
                 DebugUtils.error("Error during termination: ${e.message}")
@@ -212,7 +224,7 @@ object ScreenshotManager {
     }
 
 
-    private fun archivateFolder(folder: File) { 
+    private fun archivateFolder(folder: File, session: SessionResponse, firstTs: Long) {
         val screenshots = folder.listFiles().orEmpty().sortedBy { it.lastModified() }
         
         if (screenshots.isEmpty()) {
@@ -220,9 +232,9 @@ object ScreenshotManager {
             return
         }
 
-        lastTs = screenshots.last().nameWithoutExtension
+        val lastTs = screenshots.last().nameWithoutExtension
         val archiveFolder = getArchiveFolder()
-        val sessionId = NetworkManager.sessionId ?: "unknown"
+        val sessionId = session.sessionID
         val archiveFile = File(archiveFolder, "$sessionId-$lastTs.tar.gz")
         // Write to a temp file, then rename into place atomically. sendScreenshotArchives()
         // runs concurrently and streams whatever finished archives it finds; if it picked
@@ -245,7 +257,7 @@ object ScreenshotManager {
             }
         }
 
-        if (!tmpFile.renameTo(archiveFile)) {
+        if (!NetworkManager.publishArchive(tmpFile, archiveFile, session.token)) {
             DebugUtils.error("Failed to finalize archive ${archiveFile.name}")
             tmpFile.deleteSafely()
             return
@@ -274,7 +286,9 @@ object ScreenshotManager {
             throw IllegalStateException("Activity is finishing or destroyed")
         }
         
-        return suspendCoroutine { coroutine ->
+        // PixelCopy can skip its callback when the Activity stops. Never block the
+        // final archive (and the next capture) waiting for a cancelled frame.
+        return suspendCancellableCoroutine { coroutine ->
             try {
                 activity.screenShot { shot ->
                     if (!coroutine.context.isActive) {

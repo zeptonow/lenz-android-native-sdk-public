@@ -9,6 +9,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.openreplay.tracker.OpenReplay
 import com.openreplay.tracker.models.SessionResponse
+import com.openreplay.tracker.models.SessionRequest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -71,13 +72,22 @@ object NetworkManager {
     private const val MAX_IMAGE_UPLOAD_RETRIES = 5
     private const val IMAGE_UPLOAD_BACKOFF_BASE_MS = 1000L
 
-    private data class ImageUploadRetryState(
+    private class ImageUploadRetryState(
+        val sessionToken: String?,
         var failureCount: Int = 0,
         var nextRetryAtMs: Long = 0L
     )
 
     private val imageUploadRetryStates = mutableMapOf<String, ImageUploadRetryState>()
     private val imageUploadRetryLock = Any()
+
+    // Publish the file and its credentials together, before any upload pass can pick it up.
+    internal fun publishArchive(tmp: File, archive: File, sessionToken: String): Boolean =
+        synchronized(imageUploadRetryLock) {
+            if (!tmp.renameTo(archive)) return@synchronized false
+            imageUploadRetryStates[archive.name] = ImageUploadRetryState(sessionToken)
+            true
+        }
 
     private fun shouldSkipImageUpload(name: String): Boolean {
         synchronized(imageUploadRetryLock) {
@@ -89,7 +99,7 @@ object NetworkManager {
 
     private fun recordImageUploadFailure(name: String) {
         synchronized(imageUploadRetryLock) {
-            val state = imageUploadRetryStates.getOrPut(name) { ImageUploadRetryState() }
+            val state = imageUploadRetryStates.getOrPut(name) { ImageUploadRetryState(token) }
             state.failureCount++
             if (state.failureCount < MAX_IMAGE_UPLOAD_RETRIES) {
                 val backoffMs = IMAGE_UPLOAD_BACKOFF_BASE_MS * (1L shl (state.failureCount - 1))
@@ -202,7 +212,9 @@ object NetworkManager {
     /**
      * Check if network is available
      */
-    private fun isNetworkAvailable(): Boolean {
+    private fun isNetworkAvailable(): Boolean = canStartSession(wifiOnly = false)
+
+    internal fun canStartSession(wifiOnly: Boolean): Boolean {
         if (!this::appContext.isInitialized) return false
         
         val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -211,12 +223,13 @@ object NetworkManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val network = connectivityManager.activeNetwork ?: return false
             val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
-            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                (!wifiOnly || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
         } else {
             @Suppress("DEPRECATION")
             val networkInfo = connectivityManager.activeNetworkInfo
             @Suppress("DEPRECATION")
-            return networkInfo?.isConnected == true
+            return networkInfo?.isConnected == true && (!wifiOnly || networkInfo.type == ConnectivityManager.TYPE_WIFI)
         }
     }
 
@@ -232,7 +245,14 @@ object NetworkManager {
     }
 
 
+    internal fun clearSession() {
+        token = null
+        projectId = null
+        sessionId = null
+    }
+
     fun createSession(params: Map<String, Any>, completion: (SessionResponse?) -> Unit) {
+        val generation = SessionRequest.generation.get()
         networkScope.launch {
             if (writeToFile) {
                 token = "writeToFile"
@@ -271,12 +291,13 @@ object NetworkManager {
 
                 if (body.isNotEmpty()) {
                     val sessionResponse = Gson().fromJson(body, SessionResponse::class.java)
-                    token = sessionResponse.token
-                    sessionId = sessionResponse.sessionID
-                    projectId = sessionResponse.projectID
-
-                    // Save token for late messages
-                    token?.let { UserDefaults.lastToken = it }
+                    synchronized(OpenReplay.sessionLock) {
+                        if (SessionRequest.generation.get() != generation) return@launch
+                        token = sessionResponse.token
+                        sessionId = sessionResponse.sessionID
+                        projectId = sessionResponse.projectID
+                    }
+                    UserDefaults.lastToken = sessionResponse.token
 
                     DebugUtils.log("Session created successfully: $sessionId")
                     withContext(Dispatchers.Main) { completion(sessionResponse) }
@@ -293,7 +314,18 @@ object NetworkManager {
         }
     }
 
-    fun sendMessage(content: ByteArray, completion: (Boolean) -> Unit) {
+    // Retries must keep both the original batch index (in content) and credentials.
+    internal class MessageBatch(val content: ByteArray) {
+        val sessionToken = token
+        var failures = 0
+    }
+
+    fun sendMessage(content: ByteArray, completion: (Boolean) -> Unit) =
+        sendMessage(MessageBatch(content), completion)
+
+    internal fun sendMessage(batch: MessageBatch, completion: (Boolean) -> Unit) {
+        val content = batch.content
+        val sessionToken = batch.sessionToken
         networkScope.launch {
             if (writeToFile) {
                 appendLocalFile(content)
@@ -322,7 +354,7 @@ object NetworkManager {
                     INGEST_URL,
                     body = compressedContent,
                     headers = mapOf(
-                        "Authorization" to "Bearer $token",
+                        "Authorization" to "Bearer $sessionToken",
                         "Content-Encoding" to "gzip",
                         "Content-Type" to "application/octet-stream"
                     )
@@ -530,6 +562,7 @@ object NetworkManager {
         name: String,
         completion: (Boolean) -> Unit
     ) {
+        val originalToken = token
         networkScope.launch {
             if (shouldSkipImageUpload(name)) {
                 withContext(Dispatchers.Main) { completion(false) }
@@ -544,12 +577,17 @@ object NetworkManager {
                     "Skipping image upload: archive $name is ${images.length()} bytes " +
                         "(>$maxImageUploadSizeBytes limit)"
                 )
+                clearImageUploadRetryState(name)
                 if (images.exists()) runCatching { images.delete() }
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
 
-            val token = this@NetworkManager.token ?: run {
+            // Retry an offline archive with its original session even after a timeout.
+            val token = synchronized(imageUploadRetryLock) {
+                imageUploadRetryStates.getOrPut(name) { ImageUploadRetryState(originalToken) }.sessionToken
+            } ?: run {
+                clearImageUploadRetryState(name)
                 DebugUtils.error("No token available for sendImages.")
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
