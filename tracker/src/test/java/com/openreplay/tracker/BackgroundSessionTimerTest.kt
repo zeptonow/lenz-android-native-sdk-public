@@ -42,6 +42,14 @@ class BackgroundSessionTimerTest {
     }
 
     @Test
+    fun usesLatestLimitWhenReturningFromBackground() {
+        timer.background(100)
+        assertTrue(timer.foreground(60_100, 60_000))
+        timer.background(70_000)
+        assertFalse(timer.foreground(70_000 + timeout, 0))
+    }
+
+    @Test
     fun oldClientsCanStillResumeIndefinitely() {
         assertEquals(0L, OROptions().backgroundSessionTimeoutMs)
         timer.background(100)

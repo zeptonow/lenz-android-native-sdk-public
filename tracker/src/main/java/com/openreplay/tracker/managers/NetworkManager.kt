@@ -81,6 +81,14 @@ object NetworkManager {
     private val imageUploadRetryStates = mutableMapOf<String, ImageUploadRetryState>()
     private val imageUploadRetryLock = Any()
 
+    // Publish the file and its credentials together, before any upload pass can pick it up.
+    internal fun publishArchive(tmp: File, archive: File, sessionToken: String): Boolean =
+        synchronized(imageUploadRetryLock) {
+            if (!tmp.renameTo(archive)) return@synchronized false
+            imageUploadRetryStates[archive.name] = ImageUploadRetryState(sessionToken)
+            true
+        }
+
     private fun shouldSkipImageUpload(name: String): Boolean {
         synchronized(imageUploadRetryLock) {
             val state = imageUploadRetryStates[name] ?: return false
@@ -306,8 +314,18 @@ object NetworkManager {
         }
     }
 
-    fun sendMessage(content: ByteArray, completion: (Boolean) -> Unit) {
+    // Retries must keep both the original batch index (in content) and credentials.
+    internal class MessageBatch(val content: ByteArray) {
         val sessionToken = token
+        var failures = 0
+    }
+
+    fun sendMessage(content: ByteArray, completion: (Boolean) -> Unit) =
+        sendMessage(MessageBatch(content), completion)
+
+    internal fun sendMessage(batch: MessageBatch, completion: (Boolean) -> Unit) {
+        val content = batch.content
+        val sessionToken = batch.sessionToken
         networkScope.launch {
             if (writeToFile) {
                 appendLocalFile(content)

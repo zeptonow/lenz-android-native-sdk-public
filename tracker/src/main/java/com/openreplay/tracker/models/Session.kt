@@ -17,7 +17,6 @@ import com.openreplay.tracker.listeners.PerformanceListener
 
 object SessionRequest {
     private val params = mutableMapOf<String, Any>()
-    private val sessionId = AtomicReference<String?>()
     private val cachedSessionResponse = AtomicReference<SessionResponse?>()
     // A response (or retry) belonging to a cleared session must never restore its ID.
     internal val generation = AtomicInteger(0)
@@ -52,7 +51,6 @@ object SessionRequest {
 
     fun clear() {
         generation.incrementAndGet()
-        sessionId.set(null)
         cachedSessionResponse.set(null)
         retryCount.set(0)
         synchronized(params) {
@@ -151,7 +149,6 @@ object SessionRequest {
     ) {
         when {
             sessionResponse != null -> {
-                sessionId.set(sessionResponse.sessionID)
                 cachedSessionResponse.set(sessionResponse)
                 retryCount.set(0)
 
@@ -172,7 +169,14 @@ object SessionRequest {
 
                 retryHandler?.postDelayed({
                     synchronized(OpenReplay.sessionLock) {
-                        if (requestGeneration == generation.get()) callAPI(completion)
+                        if (requestGeneration != generation.get()) return@postDelayed
+                        if (OpenReplay.canStartSession()) {
+                            callAPI(completion)
+                        } else {
+                            // Release the in-flight guard. Foreground or reconnect will retry.
+                            retryCount.set(0)
+                            completion(null)
+                        }
                     }
                 }, RETRY_DELAY_MS)
             }
@@ -184,7 +188,9 @@ object SessionRequest {
         }
     }
 
-    fun getSessionId(): String? = sessionId.get()
+    internal fun currentSession(): SessionResponse? = cachedSessionResponse.get()
+
+    fun getSessionId(): String? = currentSession()?.sessionID
     
     private fun getTimezone(): String {
         return try {

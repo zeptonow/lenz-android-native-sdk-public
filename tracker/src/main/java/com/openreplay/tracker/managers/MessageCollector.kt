@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -24,6 +25,11 @@ object MessageCollector {
     private var nextMessageIndex = 0
     private var sendingLastMessages = false
     private val maxMessagesSize = 500_000
+    // Keep failed batches across rotation, bounded to four MB even during an outage.
+    private const val MAX_BATCH_RETRIES = 5
+    private const val MAX_PENDING_BATCHES = 8
+    @Volatile
+    private var retries = ArrayBlockingQueue<NetworkManager.MessageBatch>(MAX_PENDING_BATCHES)
     private var lateMessagesFile: File? = null
     private var tick = 0
     private var sendIntervalFuture: ScheduledFuture<*>? = null
@@ -158,14 +164,14 @@ object MessageCollector {
         // Recreate executor service for potential restart
         executorService = Executors.newScheduledThreadPool(2)
         
+        retries = ArrayBlockingQueue(MAX_PENDING_BATCHES)
         isStarted = false
         isPaused = false
         
         DebugUtils.log("MessageCollector stopped")
     }
 
-    /** A paused session has already attempted its final flush. Don't replay its queue or
-     * delayed failure callbacks with the next session's credentials or sequence number. */
+    /** Start a clean event stream. Encoded retries keep their original token and index. */
     @Synchronized
     internal fun resetForNewSession() {
         messagesWaiting = mutableListOf()
@@ -182,6 +188,7 @@ object MessageCollector {
             return
         }
         
+        retries.poll()?.let { sendBatch(it) }
         val messages = mutableListOf<ByteArray>()
         var sentSize = 0
         synchronized(messagesWaiting) {
@@ -214,15 +221,19 @@ object MessageCollector {
         }
 
         nextMessageIndex += messages.size
-        DebugUtils.log("messages batch ${content.toByteArray().size}")
+        DebugUtils.log("messages batch ${content.size()}")
 
-        val queue = messagesWaiting
-        NetworkManager.sendMessage(content.toByteArray()) { success ->
-            if (queue !== messagesWaiting) return@sendMessage
+        sendBatch(NetworkManager.MessageBatch(content.toByteArray()), sendingLastMessages)
+    }
+
+    private fun sendBatch(batch: NetworkManager.MessageBatch, last: Boolean = false) {
+        val pending = retries
+        NetworkManager.sendMessage(batch) { success ->
             if (!success) {
-                DebugUtils.log("<><>re-sending failed batch<><>")
-                synchronized(queue) { queue.addAll(0, messages) }
-            } else if (sendingLastMessages) {
+                if (++batch.failures > MAX_BATCH_RETRIES || !pending.offer(batch)) {
+                    DebugUtils.warn("Message batch retry limit reached")
+                }
+            } else if (last && pending === retries) {
                 sendingLastMessages = false
                 lateMessagesFile?.let { file ->
                     if (file.exists()) {
