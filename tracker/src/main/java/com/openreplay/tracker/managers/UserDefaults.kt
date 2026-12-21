@@ -61,6 +61,10 @@ object UserDefaults {
             }
         }
 
+    internal fun clearRejectedToken(token: String) = lock.write {
+        if (lastToken == token) lastToken = null
+    }
+
     var lastToken: String?
         get() = lock.read {
             try {

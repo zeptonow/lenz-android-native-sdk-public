@@ -2,6 +2,18 @@
 
 Android SDK for session replay and analytics tracking.
 
+## Unauthorized responses
+
+A 401 from the active session or its start request stops recording and drops
+rejected uploads. Foreground, reconnect, `resume()` and SDK reinitialization
+cannot restart it in the same process. A late 401 for an older upload leaves
+the current session alone.
+
+Call `OpenReplay.onAuthTokenChanged()` when the host replaces its login token.
+This signal carries no credentials. If recording was blocked, the SDK requests
+a new Lenz session once foreground, network and client pause settings allow.
+The signal has no effect on a healthy session. A new 401 blocks recording again.
+
 ## Setup
 
 > **📖 For detailed setup instructions, see [SETUP.md](SETUP.md)**

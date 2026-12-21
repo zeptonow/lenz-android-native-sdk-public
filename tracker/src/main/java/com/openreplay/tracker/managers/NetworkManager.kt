@@ -9,6 +9,7 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.openreplay.tracker.OpenReplay
 import com.openreplay.tracker.models.SessionResponse
+import com.openreplay.tracker.models.SessionRequest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -62,9 +63,6 @@ object NetworkManager {
     @Volatile
     var projectId: String? = null
 
-    @Volatile
-    private var token: String? = null
-
     private var writeToFile = false
     private lateinit var appContext: Context
 
@@ -112,6 +110,10 @@ object NetworkManager {
      */
     internal fun isImageArchiveTooLarge(archive: File): Boolean =
         archive.length() > maxImageUploadSizeBytes
+
+    private fun discardArchive(name: String, archive: File) {
+        if (!archive.exists() || archive.delete()) clearImageUploadRetryState(name)
+    }
 
     private fun handleImageUploadFailure(name: String, archive: File) {
         recordImageUploadFailure(name)
@@ -202,7 +204,9 @@ object NetworkManager {
     /**
      * Check if network is available
      */
-    private fun isNetworkAvailable(): Boolean {
+    private fun isNetworkAvailable(): Boolean = !OpenReplay.awaitingAuthRefresh && canStartSession(wifiOnly = false)
+
+    internal fun canStartSession(wifiOnly: Boolean): Boolean {
         if (!this::appContext.isInitialized) return false
         
         val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -211,12 +215,13 @@ object NetworkManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val network = connectivityManager.activeNetwork ?: return false
             val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
-            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                (!wifiOnly || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
         } else {
             @Suppress("DEPRECATION")
             val networkInfo = connectivityManager.activeNetworkInfo
             @Suppress("DEPRECATION")
-            return networkInfo?.isConnected == true
+            return networkInfo?.isConnected == true && (!wifiOnly || networkInfo.type == ConnectivityManager.TYPE_WIFI)
         }
     }
 
@@ -232,10 +237,21 @@ object NetworkManager {
     }
 
 
+    private suspend fun rejectSession(session: SessionResponse) {
+        session.unauthorized = true
+        withContext(Dispatchers.Main) { OpenReplay.onUnauthorized(session) }
+        UserDefaults.clearRejectedToken(session.token)
+    }
+
+    internal fun clearSession() {
+        projectId = null
+        sessionId = null
+    }
+
     fun createSession(params: Map<String, Any>, completion: (SessionResponse?) -> Unit) {
+        val generation = SessionRequest.generation.get()
         networkScope.launch {
             if (writeToFile) {
-                token = "writeToFile"
                 withContext(Dispatchers.Main) { completion(null) }
                 return@launch
             }
@@ -258,6 +274,13 @@ object NetworkManager {
                 )
 
                 val responseCode = request.responseCode
+                if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    withContext(Dispatchers.Main) {
+                        OpenReplay.onUnauthorized(null, generation)
+                        completion(null)
+                    }
+                    return@launch
+                }
                 if (responseCode !in 200..299) {
                     val errorBody = readErrorStream(request)
                     DebugUtils.error("createSession failed with code $responseCode: $errorBody")
@@ -271,12 +294,12 @@ object NetworkManager {
 
                 if (body.isNotEmpty()) {
                     val sessionResponse = Gson().fromJson(body, SessionResponse::class.java)
-                    token = sessionResponse.token
-                    sessionId = sessionResponse.sessionID
-                    projectId = sessionResponse.projectID
-
-                    // Save token for late messages
-                    token?.let { UserDefaults.lastToken = it }
+                    synchronized(OpenReplay.sessionLock) {
+                        if (SessionRequest.generation.get() != generation) return@launch
+                        sessionId = sessionResponse.sessionID
+                        projectId = sessionResponse.projectID
+                    }
+                    UserDefaults.lastToken = sessionResponse.token
 
                     DebugUtils.log("Session created successfully: $sessionId")
                     withContext(Dispatchers.Main) { completion(sessionResponse) }
@@ -294,14 +317,14 @@ object NetworkManager {
     }
 
     fun sendMessage(content: ByteArray, completion: (Boolean) -> Unit) {
+        val session = SessionRequest.currentSession()
         networkScope.launch {
             if (writeToFile) {
                 appendLocalFile(content)
                 return@launch
             }
 
-            if (!isNetworkAvailable()) {
-                DebugUtils.error("No network connection available for sendMessage")
+            if (session == null || session.unauthorized || !isNetworkAvailable()) {
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
@@ -322,14 +345,17 @@ object NetworkManager {
                     INGEST_URL,
                     body = compressedContent,
                     headers = mapOf(
-                        "Authorization" to "Bearer $token",
+                        "Authorization" to "Bearer ${session.token}",
                         "Content-Encoding" to "gzip",
                         "Content-Type" to "application/octet-stream"
                     )
                 )
 
                 val responseCode = request.responseCode
-                if (responseCode in 200..299) {
+                if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    rejectSession(session)
+                    withContext(Dispatchers.Main) { completion(false) }
+                } else if (responseCode in 200..299) {
                     DebugUtils.log("Message sent successfully")
                     withContext(Dispatchers.Main) { completion(true) }
                 } else {
@@ -347,9 +373,9 @@ object NetworkManager {
     }
 
     fun getConditions(completion: (List<ApiResponse>) -> Unit) {
+        val session = SessionRequest.currentSession()
         networkScope.launch {
-            val token = this@NetworkManager.token ?: run {
-                DebugUtils.error("No token available for getConditions.")
+            if (session == null || session.unauthorized) {
                 withContext(Dispatchers.Main) { completion(emptyList()) }
                 return@launch
             }
@@ -364,11 +390,16 @@ object NetworkManager {
             try {
                 request = createRequest(
                     method = "GET",
-                    path = "$CONDITIONS/$projectId",
-                    headers = mapOf("Authorization" to "Bearer $token")
+                    path = "$CONDITIONS/${session.projectID}",
+                    headers = mapOf("Authorization" to "Bearer ${session.token}")
                 )
 
                 val responseCode = request.responseCode
+                if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    rejectSession(session)
+                    withContext(Dispatchers.Main) { completion(emptyList()) }
+                    return@launch
+                }
                 if (responseCode !in 200..299) {
                     val errorBody = readErrorStream(request)
                     DebugUtils.error("getConditions failed with code $responseCode: $errorBody")
@@ -422,7 +453,10 @@ object NetworkManager {
         }
     }
 
-    fun sendLateMessage(content: ByteArray, completion: (Boolean) -> Unit) {
+    fun sendLateMessage(content: ByteArray, completion: (Boolean) -> Unit) =
+        sendLateMessage(content, null, completion)
+
+    internal fun sendLateMessage(content: ByteArray, source: File?, completion: (Boolean) -> Unit) {
         networkScope.launch {
             val token = UserDefaults.lastToken ?: run {
                 DebugUtils.error("No last token found for sendLateMessage.")
@@ -430,8 +464,8 @@ object NetworkManager {
                 return@launch
             }
 
-            if (!isNetworkAvailable()) {
-                DebugUtils.error("No network connection available for sendLateMessage")
+            val owner = SessionRequest.currentSession()?.takeIf { it.token == token }
+            if (owner?.unauthorized == true || !isNetworkAvailable()) {
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
@@ -459,7 +493,14 @@ object NetworkManager {
                 )
 
                 val responseCode = request.responseCode
-                if (responseCode in 200..299) {
+                if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    if (owner != null) rejectSession(owner) else UserDefaults.clearRejectedToken(token)
+                    // Do not replay rejected data with the next session's token.
+                    if (source != null && source.isFile && source.readBytes().contentEquals(content)) {
+                        source.delete()
+                    }
+                    withContext(Dispatchers.Main) { completion(false) }
+                } else if (responseCode in 200..299) {
                     DebugUtils.log("Late message sent successfully")
                     withContext(Dispatchers.Main) { completion(true) }
                 } else {
@@ -524,12 +565,17 @@ object NetworkManager {
         return MultipartParts(formHeaders, fileHeader, file, fileTrailer, closing)
     }
 
+    // Archive names end in -<timestamp>.tar.gz. Session IDs can themselves contain dashes.
+    internal fun archiveSession(name: String, current: SessionResponse?): SessionResponse? =
+        current?.takeIf { name.substringBeforeLast('-', "") == it.sessionID }
+
     fun sendImages(
         projectKey: String,
         images: File,
         name: String,
         completion: (Boolean) -> Unit
     ) {
+        val originalSession = SessionRequest.currentSession()
         networkScope.launch {
             if (shouldSkipImageUpload(name)) {
                 withContext(Dispatchers.Main) { completion(false) }
@@ -544,19 +590,20 @@ object NetworkManager {
                     "Skipping image upload: archive $name is ${images.length()} bytes " +
                         "(>$maxImageUploadSizeBytes limit)"
                 )
+                clearImageUploadRetryState(name)
                 if (images.exists()) runCatching { images.delete() }
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
 
-            val token = this@NetworkManager.token ?: run {
-                DebugUtils.error("No token available for sendImages.")
+            val session = archiveSession(name, originalSession)
+            if (session == null || session.unauthorized) {
+                discardArchive(name, images)
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
 
             if (!isNetworkAvailable()) {
-                DebugUtils.error("No network connection available for sendImages")
                 withContext(Dispatchers.Main) { completion(false) }
                 return@launch
             }
@@ -568,6 +615,8 @@ object NetworkManager {
                 var success = false
                 var request: HttpURLConnection? = null
                 try {
+                    // Another request can revoke the session while this file waits for a permit.
+                    if (session.unauthorized || OpenReplay.awaitingAuthRefresh) return@withPermit
                     val boundary = "Boundary-${UUID.randomUUID()}"
                     val parts = buildMultipartParts(
                         boundary = boundary,
@@ -583,13 +632,15 @@ object NetworkManager {
                         contentLength = parts.contentLength,
                         bodyWriter = { os -> parts.writeTo(os) },
                         headers = mapOf(
-                            "Authorization" to "Bearer $token",
+                            "Authorization" to "Bearer ${session.token}",
                             "Content-Type" to "multipart/form-data; boundary=$boundary"
                         )
                     )
 
                     val responseCode = request.responseCode
-                    if (responseCode in 200..299) {
+                    if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                        rejectSession(session)
+                    } else if (responseCode in 200..299) {
                         success = true
                         clearImageUploadRetryState(name)
                         DebugUtils.log("Images sent successfully")
@@ -603,10 +654,12 @@ object NetworkManager {
                     DebugUtils.error("Error sending images: ${e.message}")
                 } finally {
                     request?.disconnect()
-                    if (success) {
+                    if (session.unauthorized) {
+                        discardArchive(name, images)
+                    } else if (success) {
                         consecutiveImageFailures.set(0)
                         imageBackoffUntilMs = 0L
-                    } else {
+                    } else if (!OpenReplay.awaitingAuthRefresh) {
                         val n = consecutiveImageFailures.incrementAndGet()
                         val shift = (n - 1).coerceIn(0, 5)
                         val backoff = (IMAGE_BACKOFF_BASE_MS shl shift).coerceAtMost(IMAGE_BACKOFF_CAP_MS)
