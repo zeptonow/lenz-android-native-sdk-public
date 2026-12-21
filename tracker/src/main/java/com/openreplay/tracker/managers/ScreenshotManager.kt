@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.ComposeView
 import com.openreplay.tracker.OpenReplay
 import com.openreplay.tracker.SanitizableViewGroup
 import com.openreplay.tracker.listeners.PerformanceListener
+import com.openreplay.tracker.models.RecordingQuality
 import com.openreplay.tracker.models.script.ORMobilePerformanceEvent
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -516,7 +517,18 @@ object ScreenshotManager {
 
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        updated.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, quality, outputStream)
+                        val options = OpenReplay.options
+                        if (options.useLossyWebP) {
+                            // Lossy quality controls fidelity, whereas lossless quality controls effort.
+                            val lossyQuality = when (options.screenshotQuality) {
+                                RecordingQuality.Low -> 55
+                                RecordingQuality.Standard -> 70
+                                RecordingQuality.High -> 85
+                            }
+                            updated.compress(Bitmap.CompressFormat.WEBP_LOSSY, lossyQuality, outputStream)
+                        } else {
+                            updated.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, quality, outputStream)
+                        }
                     } else {
                         updated.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
                     }
