@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -20,13 +21,9 @@ class LifecycleManager(
     private var application: Application? = null
     private var currentActivityRef: WeakReference<Activity>? = null
     
-    // Track activity count to determine if app is truly in background
-    @Volatile
-    private var startedActivityCount = 0
-    
-    // Track if we're in a configuration change
-    @Volatile
-    private var isChangingConfiguration = false
+    // Registration can happen after the host Activity's onStart (e.g. React Native).
+    // Count that Activity once, even when the SDK is started from onCreate.
+    private val startedActivities = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Activity, Boolean>())
 
     val currentActivity: Activity?
         get() = currentActivityRef?.get()
@@ -43,6 +40,7 @@ class LifecycleManager(
         // Capture initial activity if provided
         initialActivity?.let {
             currentActivityRef = WeakReference(it)
+            startedActivities.add(it)
             DebugUtils.log("LifecycleManager initialized with activity: ${it.localClassName}")
         } ?: run {
             DebugUtils.log("LifecycleManager initialized without initial activity")
@@ -56,7 +54,6 @@ class LifecycleManager(
         application = null
         currentActivityRef?.clear()
         currentActivityRef = null
-        startedActivityCount = 0
         
         DebugUtils.log("LifecycleManager unregistered")
     }
@@ -68,16 +65,9 @@ class LifecycleManager(
 
     override fun onActivityStarted(activity: Activity) {
         currentActivityRef = WeakReference(activity)
-        startedActivityCount++
-        
-        // Only resume session when transitioning from background to foreground
-        if (startedActivityCount == 1) {
-            DebugUtils.log("App entering foreground - resuming tracker")
-            OpenReplay.resume()
-            Analytics.sendBackgroundEvent(0u)
-        } else {
-            DebugUtils.log("Activity started (count: $startedActivityCount): ${activity.localClassName}")
-        }
+        val returning = startedActivities.isEmpty()
+        startedActivities.add(activity)
+        if (returning) OpenReplay.onForeground(SystemClock.elapsedRealtime())
     }
 
     override fun onActivityResumed(activity: Activity) {
@@ -138,27 +128,13 @@ class LifecycleManager(
         return editText.getTag(R.id.openreplay_exclude) == true
     }
 
-    override fun onActivityPaused(activity: Activity) {
-        isChangingConfiguration = activity.isChangingConfigurations
-        if (isChangingConfiguration) {
-            DebugUtils.log("Activity paused due to configuration change: ${activity.localClassName}")
-        }
-    }
+    override fun onActivityPaused(activity: Activity) = Unit
 
     override fun onActivityStopped(activity: Activity) {
-        startedActivityCount--
-        
-        // Only pause session when all activities are stopped AND not a configuration change
-        if (startedActivityCount <= 0 && !isChangingConfiguration) {
-            DebugUtils.log("App entering background - pausing tracker")
-            Analytics.sendBackgroundEvent(1u)
-            OpenReplay.pause()
-            startedActivityCount = 0 // Ensure it doesn't go negative
-        } else {
-            DebugUtils.log("Activity stopped (remaining: $startedActivityCount): ${activity.localClassName}")
+        startedActivities.remove(activity)
+        if (startedActivities.isEmpty() && !activity.isChangingConfigurations) {
+            OpenReplay.onBackground(SystemClock.elapsedRealtime())
         }
-        
-        isChangingConfiguration = false
     }
 
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {

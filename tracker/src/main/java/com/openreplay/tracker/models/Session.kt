@@ -19,6 +19,8 @@ object SessionRequest {
     private val params = mutableMapOf<String, Any>()
     private val sessionId = AtomicReference<String?>()
     private val cachedSessionResponse = AtomicReference<SessionResponse?>()
+    // A response (or retry) belonging to a cleared session must never restore its ID.
+    internal val generation = AtomicInteger(0)
     private val retryCount = AtomicInteger(0)
     private var retryHandler: Handler? = null
     
@@ -49,6 +51,7 @@ object SessionRequest {
     }
 
     fun clear() {
+        generation.incrementAndGet()
         sessionId.set(null)
         cachedSessionResponse.set(null)
         retryCount.set(0)
@@ -132,37 +135,51 @@ object SessionRequest {
             params.toMap()
         }
 
+        val requestGeneration = generation.get()
         NetworkManager.createSession(paramsCopy) { sessionResponse ->
-            when {
-                sessionResponse != null -> {
-                    sessionId.set(sessionResponse.sessionID)
-                    cachedSessionResponse.set(sessionResponse)
-                    retryCount.set(0)
-                    
-                    synchronized(params) {
-                        params.clear()
+            synchronized(OpenReplay.sessionLock) {
+                if (requestGeneration != generation.get()) return@createSession
+                handleResponse(sessionResponse, requestGeneration, completion)
+            }
+        }
+    }
+
+    private fun handleResponse(
+        sessionResponse: SessionResponse?,
+        requestGeneration: Int,
+        completion: (SessionResponse?) -> Unit
+    ) {
+        when {
+            sessionResponse != null -> {
+                sessionId.set(sessionResponse.sessionID)
+                cachedSessionResponse.set(sessionResponse)
+                retryCount.set(0)
+
+                synchronized(params) {
+                    params.clear()
+                }
+
+                DebugUtils.log("Session created: ${sessionResponse.sessionID}")
+                completion(sessionResponse)
+            }
+            retryCount.incrementAndGet() <= MAX_RETRIES -> {
+                val currentRetry = retryCount.get()
+                DebugUtils.warn("Session creation failed, retrying ($currentRetry/$MAX_RETRIES)...")
+
+                if (retryHandler == null) {
+                    retryHandler = Handler(Looper.getMainLooper())
+                }
+
+                retryHandler?.postDelayed({
+                    synchronized(OpenReplay.sessionLock) {
+                        if (requestGeneration == generation.get()) callAPI(completion)
                     }
-                    
-                    DebugUtils.log("Session created: ${sessionResponse.sessionID}")
-                    completion(sessionResponse)
-                }
-                retryCount.incrementAndGet() <= MAX_RETRIES -> {
-                    val currentRetry = retryCount.get()
-                    DebugUtils.warn("Session creation failed, retrying ($currentRetry/$MAX_RETRIES)...")
-                    
-                    if (retryHandler == null) {
-                        retryHandler = Handler(Looper.getMainLooper())
-                    }
-                    
-                    retryHandler?.postDelayed({
-                        callAPI(completion)
-                    }, RETRY_DELAY_MS)
-                }
-                else -> {
-                    DebugUtils.error("Failed to create session after ${retryCount.get()} retries")
-                    retryCount.set(0)
-                    completion(null)
-                }
+                }, RETRY_DELAY_MS)
+            }
+            else -> {
+                DebugUtils.error("Failed to create session after ${retryCount.get()} retries")
+                retryCount.set(0)
+                completion(null)
             }
         }
     }

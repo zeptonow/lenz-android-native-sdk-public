@@ -18,6 +18,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 object MessageCollector {
+    @Volatile
     private var messagesWaiting = mutableListOf<ByteArray>()
     private val messagesWaitingBackup = mutableListOf<ByteArray>()
     private var nextMessageIndex = 0
@@ -163,6 +164,18 @@ object MessageCollector {
         DebugUtils.log("MessageCollector stopped")
     }
 
+    /** A paused session has already attempted its final flush. Don't replay its queue or
+     * delayed failure callbacks with the next session's credentials or sequence number. */
+    @Synchronized
+    internal fun resetForNewSession() {
+        messagesWaiting = mutableListOf()
+        messagesWaitingBackup.clear()
+        nextMessageIndex = 0
+        sendingLastMessages = false
+        debouncedMessage = null
+    }
+
+    @Synchronized
     private fun flushMessages() {
         if (NetworkManager.sessionId == null && !sendingLastMessages) {
             DebugUtils.log("Session not initialized yet, skipping flush")
@@ -171,10 +184,10 @@ object MessageCollector {
         
         val messages = mutableListOf<ByteArray>()
         var sentSize = 0
-        while (messagesWaiting.isNotEmpty() && sentSize + messagesWaiting.first().size <= maxMessagesSize) {
-            messagesWaiting.firstOrNull()?.let { message ->
+        synchronized(messagesWaiting) {
+            while (messagesWaiting.isNotEmpty() && sentSize + messagesWaiting.first().size <= maxMessagesSize) {
+                val message = messagesWaiting.removeAt(0)
                 messages.add(message)
-                messagesWaiting.removeAt(0)
                 sentSize += message.size
             }
         }
@@ -203,10 +216,12 @@ object MessageCollector {
         nextMessageIndex += messages.size
         DebugUtils.log("messages batch ${content.toByteArray().size}")
 
+        val queue = messagesWaiting
         NetworkManager.sendMessage(content.toByteArray()) { success ->
+            if (queue !== messagesWaiting) return@sendMessage
             if (!success) {
                 DebugUtils.log("<><>re-sending failed batch<><>")
-                messagesWaiting.addAll(0, messages)
+                synchronized(queue) { queue.addAll(0, messages) }
             } else if (sendingLastMessages) {
                 sendingLastMessages = false
                 lateMessagesFile?.let { file ->
@@ -273,14 +288,14 @@ object MessageCollector {
     }
 
     private fun sendRawMessage(data: ByteArray) {
+        val queue = messagesWaiting
         executorService.execute {
+            if (queue !== messagesWaiting) return@execute
             if (data.size > maxMessagesSize) {
                 DebugUtils.log("<><><>Single message size exceeded limit")
                 return@execute
             }
-            synchronized(messagesWaiting) {
-                messagesWaiting.add(data)
-            }
+            synchronized(queue) { queue.add(data) }
             if (OpenReplay.bufferingMode) {
                 synchronized(messagesWaitingBackup) {
                     messagesWaitingBackup.add(data)

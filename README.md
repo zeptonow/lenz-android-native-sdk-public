@@ -2,6 +2,20 @@
 
 Android SDK for session replay and analytics tracking.
 
+## Background sessions
+
+For a new replay after 30 continuous minutes in the background, pass
+`OROptions(backgroundSessionTimeoutMs = 30 * 60_000L)` to `OpenReplay.start`.
+The default is `0` (unlimited). Call `OpenReplay.setBackgroundSessionTimeoutMs(ms)`
+to update the limit for the next foreground transition.
+
+The SDK checks elapsed time, including sleep, on return. At or above the limit
+it clears the old session ID and requests a fresh session when an eligible
+connection is available. A shorter absence resumes the existing session.
+Network pauses while the app is visible do not count as background time.
+Clients should read `getSessionID()` again on foreground and reapply their
+user metadata once the new ID becomes available.
+
 ## Setup
 
 > **📖 For detailed setup instructions, see [SETUP.md](SETUP.md)**
