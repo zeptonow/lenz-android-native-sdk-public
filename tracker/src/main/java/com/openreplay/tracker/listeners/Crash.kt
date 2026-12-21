@@ -31,7 +31,7 @@ object Crash {
 
                     if (file.exists()) {
                         val crashData = file.readBytes()
-                        NetworkManager.sendLateMessage(crashData) { success ->
+                        NetworkManager.sendLateMessage(crashData, file) { success ->
                             if (success) {
                                 deleteFile(file)
                             } else {

@@ -18,6 +18,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 object MessageCollector {
+    @Volatile
     private var messagesWaiting = mutableListOf<ByteArray>()
     private val messagesWaitingBackup = mutableListOf<ByteArray>()
     private var nextMessageIndex = 0
@@ -69,7 +70,7 @@ object MessageCollector {
                     val lateData = lateMessagesFile.readBytes()
 
                     // Send late messages
-                    NetworkManager.sendLateMessage(lateData) { success ->
+                    NetworkManager.sendLateMessage(lateData, lateMessagesFile) { success ->
                         if (success) {
                             // Delete the file on successful sending
                             lateMessagesFile.delete()
@@ -163,18 +164,29 @@ object MessageCollector {
         DebugUtils.log("MessageCollector stopped")
     }
 
+    @Synchronized
+    internal fun resetForNewSession() {
+        messagesWaiting = mutableListOf()
+        messagesWaitingBackup.clear()
+        nextMessageIndex = 0
+        sendingLastMessages = false
+        debouncedMessage = null
+    }
+
+    @Synchronized
     private fun flushMessages() {
         if (NetworkManager.sessionId == null && !sendingLastMessages) {
             DebugUtils.log("Session not initialized yet, skipping flush")
             return
         }
         
+        val queue = messagesWaiting
         val messages = mutableListOf<ByteArray>()
         var sentSize = 0
-        while (messagesWaiting.isNotEmpty() && sentSize + messagesWaiting.first().size <= maxMessagesSize) {
-            messagesWaiting.firstOrNull()?.let { message ->
+        synchronized(queue) {
+            while (queue.isNotEmpty() && sentSize + queue.first().size <= maxMessagesSize) {
+                val message = queue.removeAt(0)
                 messages.add(message)
-                messagesWaiting.removeAt(0)
                 sentSize += message.size
             }
         }
@@ -204,9 +216,11 @@ object MessageCollector {
         DebugUtils.log("messages batch ${content.toByteArray().size}")
 
         NetworkManager.sendMessage(content.toByteArray()) { success ->
+            // A 401 replaces the queue. Never retry that batch in the next session.
+            if (queue !== messagesWaiting || OpenReplay.awaitingAuthRefresh) return@sendMessage
             if (!success) {
                 DebugUtils.log("<><>re-sending failed batch<><>")
-                messagesWaiting.addAll(0, messages)
+                synchronized(queue) { queue.addAll(0, messages) }
             } else if (sendingLastMessages) {
                 sendingLastMessages = false
                 lateMessagesFile?.let { file ->
@@ -223,7 +237,7 @@ object MessageCollector {
     }
 
     fun sendMessage(message: ORMessage) {
-        if (isPaused) {
+        if (isPaused || OpenReplay.awaitingAuthRefresh) {
             DebugUtils.log("MessageCollector is paused, message dropped")
             return
         }
@@ -273,14 +287,14 @@ object MessageCollector {
     }
 
     private fun sendRawMessage(data: ByteArray) {
+        val queue = messagesWaiting
         executorService.execute {
+            if (queue !== messagesWaiting) return@execute
             if (data.size > maxMessagesSize) {
                 DebugUtils.log("<><><>Single message size exceeded limit")
                 return@execute
             }
-            synchronized(messagesWaiting) {
-                messagesWaiting.add(data)
-            }
+            synchronized(queue) { queue.add(data) }
             if (OpenReplay.bufferingMode) {
                 synchronized(messagesWaitingBackup) {
                     messagesWaitingBackup.add(data)

@@ -73,7 +73,7 @@ class LifecycleManager(
         // Only resume session when transitioning from background to foreground
         if (startedActivityCount == 1) {
             DebugUtils.log("App entering foreground - resuming tracker")
-            OpenReplay.resume()
+            OpenReplay.onForeground()
             Analytics.sendBackgroundEvent(0u)
         } else {
             DebugUtils.log("Activity started (count: $startedActivityCount): ${activity.localClassName}")
@@ -82,6 +82,7 @@ class LifecycleManager(
 
     override fun onActivityResumed(activity: Activity) {
         currentActivityRef = WeakReference(activity)
+        if (OpenReplay.awaitingAuthRefresh) return
         OpenReplay.setupGestureDetectorForActivity(activity)
         
         if (OpenReplay.options.analytics) {
@@ -152,7 +153,7 @@ class LifecycleManager(
         if (startedActivityCount <= 0 && !isChangingConfiguration) {
             DebugUtils.log("App entering background - pausing tracker")
             Analytics.sendBackgroundEvent(1u)
-            OpenReplay.pause()
+            OpenReplay.onBackground()
             startedActivityCount = 0 // Ensure it doesn't go negative
         } else {
             DebugUtils.log("Activity stopped (remaining: $startedActivityCount): ${activity.localClassName}")
