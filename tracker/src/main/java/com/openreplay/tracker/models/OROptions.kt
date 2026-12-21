@@ -22,6 +22,7 @@ enum class RecordingQuality {
  * @property fps Frames per second for screen recording (default: 1, must be > 0)
  * @property screenshotFrequency Frequency of screenshot capture (default: Low)
  * @property screenshotQuality Quality of screenshot capture (default: Low)
+ * @property useLossyWebP Use lossy WebP on Android 11+ (default: true). False selects lossless WebP.
  * @property pkgVersion Package version for tracking (default: "1.0.10")
  * @property maxImageArchiveSizeBytes Max size (in bytes) of a screenshot archive that will be
  *   uploaded; archives larger than this are skipped (default: 5 MB, must be > 0)
@@ -39,7 +40,8 @@ data class OROptions(
     val screenshotFrequency: RecordingFrequency = RecordingFrequency.Low,
     val screenshotQuality: RecordingQuality = RecordingQuality.Low,
     val pkgVersion: String = "1.0.10",
-    val maxImageArchiveSizeBytes: Long = DEFAULT_MAX_IMAGE_ARCHIVE_SIZE_BYTES
+    val maxImageArchiveSizeBytes: Long = DEFAULT_MAX_IMAGE_ARCHIVE_SIZE_BYTES,
+    val useLossyWebP: Boolean = true
 ) {
     init {
         require(fps > 0) { "fps must be positive, got: $fps" }
@@ -93,6 +95,7 @@ data class OROptions(
         private var screenshotQuality: RecordingQuality = RecordingQuality.Low
         private var pkgVersion: String = DEFAULT_PKG_VERSION
         private var maxImageArchiveSizeBytes: Long = DEFAULT_MAX_IMAGE_ARCHIVE_SIZE_BYTES
+        private var useLossyWebP: Boolean = true
 
         fun crashes(value: Boolean) = apply { this.crashes = value }
         fun analytics(value: Boolean) = apply { this.analytics = value }
@@ -105,6 +108,7 @@ data class OROptions(
         fun fps(value: Int) = apply { this.fps = value }
         fun screenshotFrequency(value: RecordingFrequency) = apply { this.screenshotFrequency = value }
         fun screenshotQuality(value: RecordingQuality) = apply { this.screenshotQuality = value }
+        fun useLossyWebP(value: Boolean) = apply { this.useLossyWebP = value }
         fun pkgVersion(value: String) = apply { this.pkgVersion = value }
         fun maxImageArchiveSizeBytes(value: Long) = apply { this.maxImageArchiveSizeBytes = value }
 
@@ -121,7 +125,8 @@ data class OROptions(
             screenshotFrequency = screenshotFrequency,
             screenshotQuality = screenshotQuality,
             pkgVersion = pkgVersion,
-            maxImageArchiveSizeBytes = maxImageArchiveSizeBytes
+            maxImageArchiveSizeBytes = maxImageArchiveSizeBytes,
+            useLossyWebP = useLossyWebP
         )
     }
 }
